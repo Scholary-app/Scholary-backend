@@ -1,15 +1,42 @@
 import express from 'express';
 import passport from '../config/passport.js';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
 import prisma from '../config/prisma.js';
 import { authenticateToken } from '../middlewares/auth.middleware.js';
 
 const router = express.Router();
+const GOOGLE_OAUTH_PASSWORD = 'GOOGLE_OAUTH';
+
+function signAuthToken(user) {
+  return jwt.sign(
+    { userId: user.id, email: user.email },
+    process.env.JWT_SECRET || 'mi_secreto_super_seguro_scholary_2026',
+    { expiresIn: process.env.JWT_EXPIRES_IN || '7d' }
+  );
+}
+
+function sanitizeUser(user) {
+  const hasPassword = Boolean(user.passwordHash && user.passwordHash !== GOOGLE_OAUTH_PASSWORD);
+  const classroomConnected = Boolean(user.googleAccessToken);
+
+  return {
+    id: user.id,
+    email: user.email,
+    fullName: user.fullName,
+    avatarUrl: user.avatarUrl,
+    lateToleranceMinutes: user.lateToleranceMinutes,
+    applyThreeStrikesRule: user.applyThreeStrikesRule,
+    hasPassword,
+    hasGoogle: classroomConnected,
+    classroomConnected,
+  };
+}
 
 function parseOAuthState(rawState) {
   try {
     if (!rawState || typeof rawState !== 'string') {
-      return { client: 'web', redirectUri: '' };
+      return { client: 'web', redirectUri: '', mode: 'login', linkToken: '' };
     }
 
     const decoded = Buffer.from(rawState, 'base64url').toString('utf8');
@@ -18,18 +45,108 @@ function parseOAuthState(rawState) {
     return {
       client: parsed.client === 'mobile' ? 'mobile' : 'web',
       redirectUri: typeof parsed.redirectUri === 'string' ? parsed.redirectUri : '',
+      mode: parsed.mode === 'link' ? 'link' : 'login',
+      linkToken: typeof parsed.linkToken === 'string' ? parsed.linkToken : '',
     };
   } catch {
-    return { client: rawState === 'mobile' ? 'mobile' : 'web', redirectUri: '' };
+    return { client: rawState === 'mobile' ? 'mobile' : 'web', redirectUri: '', mode: 'login', linkToken: '' };
   }
 }
+
+router.post('/register', async (req, res, next) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const fullName = String(req.body.fullName || req.body.name || '').trim();
+    const password = String(req.body.password || '');
+
+    if (!email || !fullName || !password) {
+      return res.status(400).json({ success: false, error: 'Nombre, correo y contraseña son requeridos' });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({ success: false, error: 'La contraseña debe tener al menos 8 caracteres' });
+    }
+
+    const existingUser = await prisma.user.findUnique({ where: { email } });
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    if (existingUser) {
+      if (existingUser.passwordHash && existingUser.passwordHash !== GOOGLE_OAUTH_PASSWORD) {
+        return res.status(409).json({ success: false, error: 'Ya existe una cuenta con este correo' });
+      }
+
+      const updatedUser = await prisma.user.update({
+        where: { id: existingUser.id },
+        data: {
+          fullName,
+          passwordHash,
+          lastLogin: new Date(),
+        },
+      });
+
+      const token = signAuthToken(updatedUser);
+      return res.status(200).json({ success: true, token, user: sanitizeUser(updatedUser) });
+    }
+
+    const user = await prisma.user.create({
+      data: {
+        email,
+        fullName,
+        passwordHash,
+        lastLogin: new Date(),
+      },
+    });
+
+    const token = signAuthToken(user);
+    res.status(201).json({ success: true, token, user: sanitizeUser(user) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/login', async (req, res, next) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+
+    if (!email || !password) {
+      return res.status(400).json({ success: false, error: 'Correo y contraseña son requeridos' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || !user.passwordHash || user.passwordHash === GOOGLE_OAUTH_PASSWORD) {
+      return res.status(401).json({
+        success: false,
+        error: 'No existe una contraseña para esta cuenta. Inicia sesión con Google o crea una contraseña.',
+      });
+    }
+
+    const validPassword = await bcrypt.compare(password, user.passwordHash);
+    if (!validPassword) {
+      return res.status(401).json({ success: false, error: 'Correo o contraseña incorrectos' });
+    }
+
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLogin: new Date() },
+    });
+
+    const token = signAuthToken(updatedUser);
+    res.json({ success: true, token, user: sanitizeUser(updatedUser) });
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Iniciar autenticación con Google
 router.get('/google', (req, res, next) => {
   const isMobile = req.query.mobile === 'true';
+  const mode = req.query.mode === 'link' ? 'link' : 'login';
   const statePayload = {
     client: isMobile ? 'mobile' : 'web',
     redirectUri: isMobile && typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri : '',
+    mode,
+    linkToken: mode === 'link' && typeof req.query.token === 'string' ? req.query.token : '',
   };
   const state = Buffer.from(JSON.stringify(statePayload)).toString('base64url');
   
@@ -56,25 +173,49 @@ router.get('/google/callback',
   }),
   async (req, res, next) => {
     try {
-      // Generar JWT
-      const token = jwt.sign(
-        { userId: req.user.id, email: req.user.email },
-        process.env.JWT_SECRET || 'mi_secreto_super_seguro_scholary_2026',
-        { expiresIn: '7d' }
-      );
-      
       const state = parseOAuthState(req.query.state);
       const isMobile = state.client === 'mobile';
+      let authUser = req.user;
+
+      if (state.mode === 'link') {
+        if (!state.linkToken) {
+          throw new Error('No se recibió token para vincular Google Classroom');
+        }
+
+        const decoded = jwt.verify(
+          state.linkToken,
+          process.env.JWT_SECRET || 'mi_secreto_super_seguro_scholary_2026'
+        );
+
+        const currentUser = await prisma.user.findUnique({ where: { id: decoded.userId } });
+        if (!currentUser) {
+          throw new Error('Usuario no encontrado para vincular Google Classroom');
+        }
+
+        if (currentUser.email.toLowerCase() !== req.user.email.toLowerCase()) {
+          throw new Error('La cuenta de Google debe usar el mismo correo que tu cuenta de Scholary');
+        }
+
+        authUser = currentUser;
+      }
+
+      const token = signAuthToken(authUser);
       
       if (isMobile) {
         const redirectBase = state.redirectUri || 'scholary://auth-callback';
         const separator = redirectBase.includes('?') ? '&' : '?';
-        res.redirect(`${redirectBase}${separator}token=${encodeURIComponent(token)}`);
+        res.redirect(`${redirectBase}${separator}token=${encodeURIComponent(token)}&mode=${encodeURIComponent(state.mode)}`);
       } else {
         const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:8081';
-        res.redirect(`${frontendUrl}/auth-success?token=${token}`);
+        res.redirect(`${frontendUrl}/auth-success?token=${token}&mode=${encodeURIComponent(state.mode)}`);
       }
     } catch (error) {
+      const state = parseOAuthState(req.query.state);
+      if (state.client === 'mobile') {
+        const redirectBase = state.redirectUri || 'scholary://auth-callback';
+        const separator = redirectBase.includes('?') ? '&' : '?';
+        return res.redirect(`${redirectBase}${separator}error=${encodeURIComponent(error.message || 'No se pudo completar Google OAuth')}&mode=${encodeURIComponent(state.mode)}`);
+      }
       next(error);
     }
   }
@@ -88,16 +229,18 @@ router.get('/me', authenticateToken, async (req, res, next) => {
       select: {
         id: true,
         email: true,
+        passwordHash: true,
         fullName: true,
         avatarUrl: true,
         lateToleranceMinutes: true,
         applyThreeStrikesRule: true,
+        googleAccessToken: true,
       }
     });
     
     if (!user) return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
     
-    res.json({ success: true, user });
+    res.json({ success: true, user: sanitizeUser(user) });
   } catch (error) {
     next(error);
   }
