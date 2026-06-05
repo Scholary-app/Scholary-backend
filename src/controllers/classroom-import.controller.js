@@ -2,6 +2,7 @@ import prisma from '../config/prisma.js';
 import { v4 as uuidv4 } from 'uuid';
 
 const CLASSROOM_API_BASE = 'https://classroom.googleapis.com';
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 
 // Extraer matrícula del email (ej: al071392@uacam.mx → 71392)
 function extractEnrollmentFromEmail(email) {
@@ -63,6 +64,53 @@ const makeClassroomRequest = async (accessToken, path) => {
   };
 };
 
+const getValidGoogleAccessToken = async (user) => {
+  if (!user.googleAccessToken) {
+    throw new Error('No tienes Google Classroom sincronizado. Conecta Google Classroom primero.');
+  }
+
+  const expiresAt = user.googleTokenExpiresAt ? new Date(user.googleTokenExpiresAt).getTime() : 0;
+  const refreshBufferMs = 60 * 1000;
+
+  if (expiresAt && expiresAt - refreshBufferMs > Date.now()) {
+    return user.googleAccessToken;
+  }
+
+  if (!user.googleRefreshToken) {
+    throw new Error('Tu conexión con Google Classroom expiró. Reconecta Google Classroom.');
+  }
+
+  const response = await fetch(GOOGLE_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      client_id: process.env.GOOGLE_CLIENT_ID,
+      client_secret: process.env.GOOGLE_CLIENT_SECRET,
+      refresh_token: user.googleRefreshToken,
+      grant_type: 'refresh_token',
+    }),
+  });
+
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok || !data?.access_token) {
+    throw new Error('No se pudo renovar la conexión con Google Classroom. Reconecta Google Classroom.');
+  }
+
+  const expiresInSeconds = Number(data.expires_in || 3600);
+  await prisma.user.update({
+    where: { id: user.id },
+    data: {
+      googleAccessToken: data.access_token,
+      googleTokenExpiresAt: new Date(Date.now() + expiresInSeconds * 1000),
+    },
+  });
+
+  return data.access_token;
+};
+
 /**
  * POST /api/classes/import-from-classroom
  * Importa clases y estudiantes desde Google Classroom
@@ -83,11 +131,13 @@ export const importFromClassroom = async (req, res, next) => {
       });
     }
 
+    const googleAccessToken = await getValidGoogleAccessToken(user);
+
     // 2. Obtener lista de clases desde Google Classroom
     let classroomList;
     try {
       const response = await makeClassroomRequest(
-        user.googleAccessToken,
+        googleAccessToken,
         '/v1/courses?pageSize=100&courseStates=ACTIVE'
       );
 
@@ -155,7 +205,7 @@ export const importFromClassroom = async (req, res, next) => {
         let studentsList = [];
         try {
           const response = await makeClassroomRequest(
-            user.googleAccessToken,
+            googleAccessToken,
             `/v1/courses/${classroomCourse.id}/students?pageSize=100`
           );
 
@@ -294,9 +344,11 @@ export const getClassroomClassesList = async (req, res, next) => {
       });
     }
 
+    const googleAccessToken = await getValidGoogleAccessToken(user);
+
     try {
       const response = await makeClassroomRequest(
-        user.googleAccessToken,
+        googleAccessToken,
         '/v1/courses?pageSize=100&courseStates=ACTIVE'
       );
 
