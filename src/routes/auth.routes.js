@@ -16,9 +16,22 @@ function hashPasswordResetToken(token) {
 }
 
 function buildPasswordResetUrl(token) {
-  const resetBaseUrl = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
-  const separator = resetBaseUrl.includes('?') ? '&' : '?';
-  return `${resetBaseUrl}${separator}token=${encodeURIComponent(token)}`;
+  const publicBaseUrl = process.env.PASSWORD_RESET_PUBLIC_URL || process.env.BACKEND_PUBLIC_URL;
+
+  if (publicBaseUrl) {
+    const normalizedBaseUrl = publicBaseUrl.replace(/\/$/, '');
+    return `${normalizedBaseUrl}/api/auth/reset-password/redirect?token=${encodeURIComponent(token)}`;
+  }
+
+  const appDeepLink = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
+  const separator = appDeepLink.includes('?') ? '&' : '?';
+  return `${appDeepLink}${separator}token=${encodeURIComponent(token)}`;
+}
+
+function buildPasswordResetDeepLink(token) {
+  const appDeepLink = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
+  const separator = appDeepLink.includes('?') ? '&' : '?';
+  return `${appDeepLink}${separator}token=${encodeURIComponent(token)}`;
 }
 
 function signAuthToken(user) {
@@ -200,6 +213,106 @@ router.post('/forgot-password', async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+router.get('/reset-password/redirect', (req, res) => {
+  const token = String(req.query.token || '').trim();
+
+  if (!token) {
+    return res.status(400).send('Enlace de recuperación inválido.');
+  }
+
+  const deepLink = buildPasswordResetDeepLink(token);
+  const safeDeepLink = deepLink
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Scholary | Recuperar contraseña</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f8f8f8;
+        color: #333333;
+      }
+      main {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      section {
+        width: 100%;
+        max-width: 420px;
+        background: #ffffff;
+        border-radius: 18px;
+        padding: 28px;
+        box-shadow: 0 18px 50px rgba(24, 24, 27, 0.08);
+        text-align: center;
+      }
+      .logo {
+        width: 72px;
+        height: 72px;
+        border-radius: 22px;
+        margin: 0 auto 16px;
+        background: linear-gradient(135deg, #9b5fb7, #c97ba4);
+        color: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 34px;
+        font-weight: 800;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 24px;
+      }
+      p {
+        margin: 0 0 22px;
+        color: #666666;
+        line-height: 1.5;
+      }
+      a {
+        display: inline-block;
+        background: #9b5fb7;
+        color: #ffffff;
+        text-decoration: none;
+        padding: 13px 18px;
+        border-radius: 10px;
+        font-weight: 700;
+      }
+      small {
+        display: block;
+        margin-top: 18px;
+        color: #999999;
+        line-height: 1.4;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section>
+        <div class="logo">S</div>
+        <h1>Abriendo Scholary</h1>
+        <p>Si la app no se abre automáticamente, toca el botón para continuar con la recuperación.</p>
+        <a href="${safeDeepLink}">Abrir Scholary</a>
+        <small>Este enlace solo funciona si tienes la app instalada.</small>
+      </section>
+    </main>
+    <script>
+      window.location.href = "${safeDeepLink}";
+    </script>
+  </body>
+</html>`);
 });
 
 router.post('/reset-password', async (req, res, next) => {
