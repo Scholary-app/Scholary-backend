@@ -2,11 +2,24 @@ import express from 'express';
 import passport from '../config/passport.js';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import prisma from '../config/prisma.js';
 import { authenticateToken } from '../middlewares/auth.middleware.js';
+import { sendPasswordResetEmail } from '../services/email.service.js';
 
 const router = express.Router();
 const GOOGLE_OAUTH_PASSWORD = 'GOOGLE_OAUTH';
+const PASSWORD_RESET_EXPIRES_MINUTES = 30;
+
+function hashPasswordResetToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function buildPasswordResetUrl(token) {
+  const resetBaseUrl = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
+  const separator = resetBaseUrl.includes('?') ? '&' : '?';
+  return `${resetBaseUrl}${separator}token=${encodeURIComponent(token)}`;
+}
 
 function signAuthToken(user) {
   return jwt.sign(
@@ -133,6 +146,111 @@ router.post('/login', async (req, res, next) => {
 
     const token = signAuthToken(updatedUser);
     res.json({ success: true, token, user: sanitizeUser(updatedUser) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/forgot-password', async (req, res, next) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+
+    if (!email) {
+      return res.status(400).json({ success: false, error: 'Correo requerido' });
+    }
+
+    const genericResponse = {
+      success: true,
+      message: 'Si existe una cuenta con ese correo, enviaremos instrucciones para recuperar la contraseña.',
+    };
+
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || !user.passwordHash || user.passwordHash === GOOGLE_OAUTH_PASSWORD) {
+      return res.json(genericResponse);
+    }
+
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = hashPasswordResetToken(token);
+    const expiresAt = new Date(Date.now() + PASSWORD_RESET_EXPIRES_MINUTES * 60 * 1000);
+
+    await prisma.$transaction([
+      prisma.passwordResetToken.updateMany({
+        where: {
+          userId: user.id,
+          usedAt: null,
+        },
+        data: { usedAt: new Date() },
+      }),
+      prisma.passwordResetToken.create({
+        data: {
+          userId: user.id,
+          tokenHash,
+          expiresAt,
+        },
+      }),
+    ]);
+
+    await sendPasswordResetEmail({
+      to: user.email,
+      fullName: user.fullName,
+      resetUrl: buildPasswordResetUrl(token),
+    });
+
+    res.json(genericResponse);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/reset-password', async (req, res, next) => {
+  try {
+    const token = String(req.body.token || '').trim();
+    const password = String(req.body.password || '');
+
+    if (!token || !password) {
+      return res.status(400).json({ success: false, error: 'Token y contraseña son requeridos' });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({ success: false, error: 'La contraseña debe tener al menos 8 caracteres' });
+    }
+
+    const tokenHash = hashPasswordResetToken(token);
+    const resetToken = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
+
+    if (!resetToken || resetToken.usedAt || resetToken.expiresAt <= new Date()) {
+      return res.status(400).json({
+        success: false,
+        error: 'El enlace de recuperación es inválido o expiró',
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: resetToken.userId },
+        data: {
+          passwordHash,
+          lastLogin: null,
+        },
+      }),
+      prisma.passwordResetToken.updateMany({
+        where: {
+          userId: resetToken.userId,
+          usedAt: null,
+        },
+        data: { usedAt: new Date() },
+      }),
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Contraseña actualizada correctamente',
+    });
   } catch (error) {
     next(error);
   }
