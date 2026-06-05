@@ -3,6 +3,18 @@ import { v4 as uuidv4 } from 'uuid';
 
 const CLASSROOM_API_BASE = 'https://classroom.googleapis.com';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const DEFAULT_CLASSROOM_IMPORT_CONCURRENCY = 6;
+const MAX_CLASSROOM_IMPORT_CONCURRENCY = 12;
+const WRITE_CHUNK_SIZE = 500;
+
+const CLASSROOM_IMPORT_CONCURRENCY = (() => {
+  const parsed = Number(process.env.CLASSROOM_IMPORT_CONCURRENCY || DEFAULT_CLASSROOM_IMPORT_CONCURRENCY);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_CLASSROOM_IMPORT_CONCURRENCY;
+  }
+
+  return Math.min(Math.floor(parsed), MAX_CLASSROOM_IMPORT_CONCURRENCY);
+})();
 
 // Extraer matrícula del email (ej: al071392@uacam.mx → 71392)
 function extractEnrollmentFromEmail(email) {
@@ -111,6 +123,83 @@ const getValidGoogleAccessToken = async (user) => {
   return data.access_token;
 };
 
+const mapWithConcurrency = async (items, limit, mapper) => {
+  if (!items.length) return [];
+
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  const workerCount = Math.min(Math.max(limit, 1), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+};
+
+const chunkArray = (items, size) => {
+  const chunks = [];
+
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+
+  return chunks;
+};
+
+const normalizeStudentFromClassroom = (classroomStudent) => {
+  const studentEmail = classroomStudent.profile?.emailAddress || null;
+  const studentName = classroomStudent.profile?.name?.fullName || 'Estudiante sin nombre';
+  let studentId = classroomStudent.userId || classroomStudent.profile?.id;
+  const photoUrl = classroomStudent.profile?.photoUrl || null;
+
+  if (!studentId && studentEmail) {
+    const extractedEnrollment = extractEnrollmentFromEmail(studentEmail);
+    if (extractedEnrollment) {
+      studentId = extractedEnrollment;
+    }
+  }
+
+  if (!studentId) {
+    studentId = `GC_${uuidv4().substring(0, 8)}`;
+  }
+
+  return {
+    studentId,
+    fullName: studentName,
+    email: studentEmail,
+    emailKey: studentEmail?.toLowerCase() || null,
+    avatarUrl: photoUrl,
+  };
+};
+
+const getStudentKey = (student) => student.emailKey || student.studentId;
+
+const buildStudentLookup = (students) => {
+  const lookup = new Map();
+
+  for (const student of students) {
+    lookup.set(`studentId:${student.studentId}`, student);
+    if (student.email) {
+      lookup.set(`email:${student.email.toLowerCase()}`, student);
+    }
+  }
+
+  return lookup;
+};
+
+const findStudentInLookup = (lookup, normalizedStudent) => {
+  return (
+    lookup.get(`studentId:${normalizedStudent.studentId}`) ||
+    (normalizedStudent.emailKey ? lookup.get(`email:${normalizedStudent.emailKey}`) : null)
+  );
+};
+
 /**
  * POST /api/classes/import-from-classroom
  * Importa clases y estudiantes desde Google Classroom
@@ -172,37 +261,13 @@ export const importFromClassroom = async (req, res, next) => {
       });
     }
 
-    // 3. Importar cada clase y sus estudiantes
-    const importedClasses = [];
-
-    for (const classroomCourse of classroomList) {
-      try {
-        // Crear la clase en Scholary si no existe
-        let scholaryClass = await prisma.class.findFirst({
-          where: {
-            userId,
-            name: classroomCourse.name
-          }
-        });
-
-        if (!scholaryClass) {
-          // Extraer el nombre del tema (subject) si está disponible
-          const description = classroomCourse.description || '';
-          
-          scholaryClass = await prisma.class.create({
-            data: {
-              userId,
-              name: classroomCourse.name,
-              subject: classroomCourse.section || 'Sin asignatura',
-              description: description,
-              group: classroomCourse.section || 'Grupo A',
-              color: '#7C3AED' // Color por defecto
-            }
-          });
-        }
-
-        // 4. Obtener estudiantes de la clase
+    // 3. Obtener estudiantes de Classroom en paralelo con límite para no saturar la API.
+    const coursesWithStudents = await mapWithConcurrency(
+      classroomList,
+      CLASSROOM_IMPORT_CONCURRENCY,
+      async (classroomCourse) => {
         let studentsList = [];
+
         try {
           const response = await makeClassroomRequest(
             googleAccessToken,
@@ -222,93 +287,172 @@ export const importFromClassroom = async (req, res, next) => {
           }
         } catch (error) {
           console.error(`Error importing students for class ${classroomCourse.id}:`, error.message);
-          // Continuamos sin los estudiantes si falla
         }
 
-        // 5. Crear/actualizar estudiantes y crear relaciones ClassStudent
-        for (const classroomStudent of studentsList) {
-          try {
-            const studentEmail = classroomStudent.profile?.emailAddress;
-            const studentName = classroomStudent.profile?.name?.fullName || 'Estudiante sin nombre';
-            let studentId = classroomStudent.userId || classroomStudent.profile?.id;
-            const photoUrl = classroomStudent.profile?.photoUrl || null;
+        return {
+          classroomCourse,
+          studentsList,
+          normalizedStudents: studentsList.map(normalizeStudentFromClassroom),
+        };
+      }
+    );
 
-            // Intentar extraer la matrícula del email si studentId no está disponible
-            if (!studentId && studentEmail) {
-              const extractedEnrollment = extractEnrollmentFromEmail(studentEmail);
-              if (extractedEnrollment) {
-                studentId = extractedEnrollment;
-              }
-            }
+    // 4. Crear las clases primero para tener sus ids disponibles.
+    const classByCourseId = new Map();
 
-            // Si aún no hay studentId, generar uno
-            if (!studentId) {
-              studentId = `GC_${uuidv4().substring(0, 8)}`;
-            }
-
-            // Crear estudiante si no existe
-            let scholaryStudent = await prisma.student.findFirst({
-              where: {
-                userId,
-                email: studentEmail || undefined,
-                studentId: studentId
-              }
-            });
-
-            if (!scholaryStudent) {
-              scholaryStudent = await prisma.student.create({
-                data: {
-                  userId,
-                  studentId: studentId,
-                  fullName: studentName,
-                  email: studentEmail,
-                  avatarUrl: photoUrl,
-                  qrCode: `SCHOLARY_STUDENT_${uuidv4()}`
-                }
-              });
-            } else {
-              // Refresca datos de perfil cuando el alumno ya existe para mantener foto/nombre actualizados.
-              scholaryStudent = await prisma.student.update({
-                where: { id: scholaryStudent.id },
-                data: {
-                  fullName: studentName,
-                  email: studentEmail,
-                  avatarUrl: photoUrl || scholaryStudent.avatarUrl,
-                  ...(scholaryStudent.qrCode ? {} : { qrCode: `SCHOLARY_STUDENT_${uuidv4()}` }),
-                },
-              });
-            }
-
-            // Crear relación ClassStudent si no existe
-            await prisma.classStudent.upsert({
-              where: {
-                unique_class_student: {
-                  classId: scholaryClass.id,
-                  studentId: scholaryStudent.id
-                }
-              },
-              update: { status: 'active' },
-              create: {
-                classId: scholaryClass.id,
-                studentId: scholaryStudent.id,
-                status: 'active'
-              }
-            });
-          } catch (error) {
-            console.error(`Error importing student:`, error.message);
-            // Continuamos con el siguiente estudiante
+    for (const { classroomCourse } of coursesWithStudents) {
+      try {
+        let scholaryClass = await prisma.class.findFirst({
+          where: {
+            userId,
+            name: classroomCourse.name
           }
-        }
-
-        importedClasses.push({
-          id: scholaryClass.id,
-          name: scholaryClass.name,
-          studentCount: studentsList.length
         });
 
+        if (!scholaryClass) {
+          // Extraer el nombre del tema (subject) si está disponible
+          const description = classroomCourse.description || '';
+          
+          scholaryClass = await prisma.class.create({
+            data: {
+              userId,
+              name: classroomCourse.name,
+              subject: classroomCourse.section || 'Sin asignatura',
+              description: description,
+              group: classroomCourse.section || 'Grupo A',
+              color: '#7C3AED'
+            }
+          });
+        }
+
+        classByCourseId.set(classroomCourse.id, scholaryClass);
       } catch (error) {
         console.error(`Error importing class ${classroomCourse.name}:`, error.message);
-        // Continuamos con la siguiente clase
+      }
+    }
+
+    // 5. Consolidar alumnos únicos antes de escribir en BD para evitar duplicados entre clases.
+    const uniqueStudentsByKey = new Map();
+    for (const courseData of coursesWithStudents) {
+      for (const normalizedStudent of courseData.normalizedStudents) {
+        const key = getStudentKey(normalizedStudent);
+        if (!uniqueStudentsByKey.has(key)) {
+          uniqueStudentsByKey.set(key, normalizedStudent);
+        }
+      }
+    }
+
+    const uniqueStudents = Array.from(uniqueStudentsByKey.values());
+    const studentIds = [...new Set(uniqueStudents.map(student => student.studentId).filter(Boolean))];
+    const emails = [...new Set(uniqueStudents.map(student => student.email).filter(Boolean))];
+
+    const existingStudents = uniqueStudents.length
+      ? await prisma.student.findMany({
+          where: {
+            userId,
+            OR: [
+              ...(studentIds.length ? [{ studentId: { in: studentIds } }] : []),
+              ...(emails.length ? [{ email: { in: emails } }] : []),
+            ],
+          },
+        })
+      : [];
+
+    const existingLookup = buildStudentLookup(existingStudents);
+    const studentsToCreate = uniqueStudents
+      .filter(student => !findStudentInLookup(existingLookup, student))
+      .map(student => ({
+        userId,
+        studentId: student.studentId,
+        fullName: student.fullName,
+        email: student.email,
+        avatarUrl: student.avatarUrl,
+        qrCode: `SCHOLARY_STUDENT_${uuidv4()}`,
+      }));
+
+    if (studentsToCreate.length) {
+      await prisma.student.createMany({ data: studentsToCreate });
+    }
+
+    const allImportedStudents = uniqueStudents.length
+      ? await prisma.student.findMany({
+          where: {
+            userId,
+            OR: [
+              ...(studentIds.length ? [{ studentId: { in: studentIds } }] : []),
+              ...(emails.length ? [{ email: { in: emails } }] : []),
+            ],
+          },
+        })
+      : [];
+
+    const importedStudentLookup = buildStudentLookup(allImportedStudents);
+    const studentsToUpdate = uniqueStudents
+      .map(student => ({ normalized: student, existing: findStudentInLookup(importedStudentLookup, student) }))
+      .filter(({ existing, normalized }) => {
+        if (!existing) return false;
+        return (
+          existing.fullName !== normalized.fullName ||
+          existing.email !== normalized.email ||
+          (!existing.avatarUrl && normalized.avatarUrl) ||
+          !existing.qrCode
+        );
+      });
+
+    await mapWithConcurrency(studentsToUpdate, CLASSROOM_IMPORT_CONCURRENCY, ({ existing, normalized }) =>
+      prisma.student.update({
+        where: { id: existing.id },
+        data: {
+          fullName: normalized.fullName,
+          email: normalized.email,
+          avatarUrl: normalized.avatarUrl || existing.avatarUrl,
+          ...(existing.qrCode ? {} : { qrCode: `SCHOLARY_STUDENT_${uuidv4()}` }),
+        },
+      })
+    );
+
+    // 6. Crear relaciones clase-alumno en lote.
+    const classStudentRows = [];
+    const importedClasses = [];
+
+    for (const courseData of coursesWithStudents) {
+      const scholaryClass = classByCourseId.get(courseData.classroomCourse.id);
+      if (!scholaryClass) continue;
+
+      for (const normalizedStudent of courseData.normalizedStudents) {
+        const scholaryStudent = findStudentInLookup(importedStudentLookup, normalizedStudent);
+        if (!scholaryStudent) continue;
+
+        classStudentRows.push({
+          classId: scholaryClass.id,
+          studentId: scholaryStudent.id,
+          status: 'active',
+        });
+      }
+
+      importedClasses.push({
+        id: scholaryClass.id,
+        name: scholaryClass.name,
+        studentCount: courseData.studentsList.length
+      });
+    }
+
+    if (classStudentRows.length) {
+      for (const rowsChunk of chunkArray(classStudentRows, WRITE_CHUNK_SIZE)) {
+        await prisma.classStudent.createMany({
+          data: rowsChunk,
+          skipDuplicates: true,
+        });
+
+        await prisma.classStudent.updateMany({
+          where: {
+            OR: rowsChunk.map(row => ({
+              classId: row.classId,
+              studentId: row.studentId,
+            })),
+          },
+          data: { status: 'active' },
+        });
       }
     }
 
