@@ -83,8 +83,39 @@ export const updateSettings = async (req, res, next) => {
 
 export const deleteAccount = async (req, res, next) => {
   try {
-    await prisma.user.delete({
-      where: { id: req.user.userId }
+    const userId = req.user.userId;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        error: 'Usuario no encontrado',
+      });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      // Borrar clases elimina en cascada horarios, sesiones, registros y relaciones clase-alumno.
+      await tx.class.deleteMany({
+        where: { userId },
+      });
+
+      // Borrar alumnos elimina en cascada cualquier relación o registro restante del usuario.
+      await tx.student.deleteMany({
+        where: { userId },
+      });
+
+      // Defensa extra para sesiones creadas por el usuario que no pertenezcan a clases ya eliminadas.
+      await tx.attendanceSession.deleteMany({
+        where: { createdBy: userId },
+      });
+
+      await tx.user.delete({
+        where: { id: userId },
+      });
     });
     
     res.json({ 
