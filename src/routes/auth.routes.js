@@ -10,6 +10,7 @@ import { sendPasswordResetEmail } from '../services/email.service.js';
 const router = express.Router();
 const GOOGLE_OAUTH_PASSWORD = 'GOOGLE_OAUTH';
 const PASSWORD_RESET_EXPIRES_MINUTES = 30;
+const DEFAULT_PASSWORD_RESET_DEEP_LINK = 'scholary:///reset-password';
 
 function hashPasswordResetToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -23,15 +24,25 @@ function buildPasswordResetUrl(token) {
     return `${normalizedBaseUrl}/api/auth/reset-password/redirect?token=${encodeURIComponent(token)}`;
   }
 
-  const appDeepLink = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
+  const appDeepLink = normalizePasswordResetDeepLinkBase(process.env.PASSWORD_RESET_REDIRECT_URL);
   const separator = appDeepLink.includes('?') ? '&' : '?';
   return `${appDeepLink}${separator}token=${encodeURIComponent(token)}`;
 }
 
 function buildPasswordResetDeepLink(token) {
-  const appDeepLink = process.env.PASSWORD_RESET_REDIRECT_URL || 'scholary://reset-password';
+  const appDeepLink = normalizePasswordResetDeepLinkBase(process.env.PASSWORD_RESET_REDIRECT_URL);
   const separator = appDeepLink.includes('?') ? '&' : '?';
   return `${appDeepLink}${separator}token=${encodeURIComponent(token)}`;
+}
+
+function normalizePasswordResetDeepLinkBase(rawDeepLink) {
+  const deepLink = rawDeepLink || DEFAULT_PASSWORD_RESET_DEEP_LINK;
+
+  if (deepLink === 'scholary://reset-password') {
+    return DEFAULT_PASSWORD_RESET_DEEP_LINK;
+  }
+
+  return deepLink;
 }
 
 function signAuthToken(user) {
